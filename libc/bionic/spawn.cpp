@@ -114,6 +114,27 @@ struct __posix_spawnattr {
   } sigmask, sigdefault;
 };
 
+// close_range(CLOSE_RANGE_CLOEXEC) needs Linux 5.11 (close_range() itself, 5.9). A kernel
+// without it fails with EINVAL (ENOSYS before 5.9), and every posix_spawn() with
+// POSIX_SPAWN_CLOEXEC_DEFAULT then exited 127 in the child: for example the dnsmasq that
+// netd starts for tethering, on a device that keeps a 5.10 kernel. Mark the descriptors one by
+// one instead. This runs in the child of vfork(), so it only makes system calls, and the
+// child has its own descriptor table: the parent's descriptors are not changed.
+static bool SetCloexecOnFdsFrom3() {
+  if (close_range(3, ~0U, CLOSE_RANGE_CLOEXEC) == 0) return true;
+  if (errno != EINVAL && errno != ENOSYS) return false;
+
+  // A descriptor is below the limit that was in force when it was opened, and the kernel
+  // limits them to fs.nr_open, 1 << 20 by default.
+  struct rlimit64 limit;
+  if (getrlimit64(RLIMIT_NOFILE, &limit) == -1) return false;
+  const rlim64_t end = (limit.rlim_cur < (1 << 20)) ? limit.rlim_cur : (1 << 20);
+  for (rlim64_t fd = 3; fd < end; ++fd) {
+    fcntl(static_cast<int>(fd), F_SETFD, FD_CLOEXEC);  // EBADF: not open, nothing to mark.
+  }
+  return true;
+}
+
 static void ApplyAttrs(short flags, const posix_spawnattr_t* attr) {
   // POSIX: "If POSIX_SPAWN_SETSIGDEF is set ... signals in sigdefault ...
   // shall be set to their default actions in the child process."
@@ -154,7 +175,7 @@ static void ApplyAttrs(short flags, const posix_spawnattr_t* attr) {
 
   if ((flags & POSIX_SPAWN_CLOEXEC_DEFAULT) != 0) {
     // mark all open fds except stdin/out/err as close-on-exec
-    if (close_range(3, ~0U, CLOSE_RANGE_CLOEXEC)) _exit(127);
+    if (!SetCloexecOnFdsFrom3()) _exit(127);
   }
 }
 

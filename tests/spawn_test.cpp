@@ -20,6 +20,10 @@
 #include <fcntl.h>
 #include <sys/cdefs.h>
 
+#include <algorithm>
+#include <string>
+#include <vector>
+
 #include <gtest/gtest.h>
 
 #include "SignalUtils.h"
@@ -565,4 +569,49 @@ TEST(spawn, posix_spawn_dup2_CLOEXEC) {
   ASSERT_EQ(expected, content);
 
   AssertChildExited(pid, 0);
+}
+
+TEST(spawn, posix_spawn_POSIX_SPAWN_CLOEXEC_DEFAULT) {
+  // A descriptor that is not close-on-exec must not reach the child, while the ones the file
+  // actions set up (they run after the flag) must. On a kernel without CLOSE_RANGE_CLOEXEC
+  // (before Linux 5.11) this goes through the fallback of SetCloexecOnFdsFrom3.
+  int inherited = open("/proc/version", O_RDONLY);
+  ASSERT_NE(-1, inherited);
+  int high = fcntl(inherited, F_DUPFD, 40);  // F_DUPFD does not set O_CLOEXEC.
+  ASSERT_EQ(40, high);
+
+  int fds[2];
+  ASSERT_NE(-1, pipe(fds));
+
+  posix_spawnattr_t sa;
+  ASSERT_EQ(0, posix_spawnattr_init(&sa));
+  ASSERT_EQ(0, posix_spawnattr_setflags(&sa, POSIX_SPAWN_CLOEXEC_DEFAULT));
+
+  posix_spawn_file_actions_t fa;
+  ASSERT_EQ(0, posix_spawn_file_actions_init(&fa));
+  ASSERT_EQ(0, posix_spawn_file_actions_addclose(&fa, fds[0]));
+  ASSERT_EQ(0, posix_spawn_file_actions_adddup2(&fa, fds[1], 1));
+  ASSERT_EQ(0, posix_spawn_file_actions_addclose(&fa, fds[1]));
+
+  // The child lists its own descriptors.
+  ExecTestHelper eth;
+  eth.SetArgs({"ls", "/proc/self/fd", nullptr});
+  pid_t pid;
+  ASSERT_EQ(0, posix_spawnp(&pid, eth.GetArg0(), &fa, &sa, eth.GetArgs(), eth.GetEnv()));
+  ASSERT_EQ(0, posix_spawn_file_actions_destroy(&fa));
+  ASSERT_EQ(0, posix_spawnattr_destroy(&sa));
+  ASSERT_EQ(0, close(fds[1]));
+  std::string content;
+  ASSERT_TRUE(android::base::ReadFdToString(fds[0], &content));
+  ASSERT_EQ(0, close(fds[0]));
+  AssertChildExited(pid, 0);
+
+  std::vector<std::string> listed = android::base::Split(content, "\n");
+  EXPECT_EQ(listed.end(), std::find(listed.begin(), listed.end(), std::to_string(high)));
+  EXPECT_NE(listed.end(), std::find(listed.begin(), listed.end(), "1")) << content;
+
+  // The parent keeps its descriptors as they were.
+  EXPECT_EQ(0, fcntl(high, F_GETFD) & FD_CLOEXEC);
+  ASSERT_EQ(0, close(high));
+  ASSERT_EQ(0, close(inherited));
 }
